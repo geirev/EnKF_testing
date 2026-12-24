@@ -1,0 +1,6 @@
+&experiment
+ nx=128, nrens=80, nrobs=16, ne=5
+ covmodel='gaussian', analysis_covmodel='same'
+ rh=12, rd=10, truncation=1.0
+ seed=12345, ndump=0, write_tecplot=.false.
+/

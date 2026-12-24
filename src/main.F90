@@ -1,204 +1,114 @@
 program main
-
-
-! Test program for EnKF analysis
-   use mod_dimensions
-   use m_pseudo1D
-   use m_fixsample1D
-   use m_set_random_seed2
-   use m_enkf
-   use m_measurements
-   use m_ensmean
-   use m_ensvar
-   use m_obspert
-   use m_tecsol
-   use m_dumpensemble
-   use m_residuals
+   use m_config
+   use m_pseudo1D, only: pseudo1D
+   use m_fixsample1D, only: fixsample1D
+   use m_enkf, only: enkf
+   use m_measurements, only: measurements
+   use m_ensmean, only: ensmean
+   use m_ensvar, only: ensvar
+   use m_obspert, only: obspert
+   use m_tecsol, only: tecsol
+   use m_dumpensemble, only: dumpensemble
+   use m_residuals, only: residuals,diagnostic
    implicit none
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! Analysis scheme to use
-   integer mode_analysis                           ! 10 Stochastic EnKF, Exact inversion with diagonal R
-                                                   ! 11 Stochastic EnKF, Eigen value decomposition of (SS'+(N-1)R) 
-                                                   ! 12 Stochastic EnKF, Eigen value decomposition of (SS'+(N-1)Re)  Re=EE'
-                                                   ! 13 Stochastic EnKF, Subspace inversion of        (SS'+(N-1)EE)
-                                                   ! 21 SQRT EnKF, Subspace inversion of        (SS'+R)
-                                                   ! 22 SQRT EnKF, Subspace inversion of        (SS'+(N-1)Re)        Re=EE'
-                                                   ! 23 SQRT EnKF, Subspace inversion of        (SS'+EE')
-! Main tests of consistency between schemes: 
-! nrobs < nrens, truncation=1.00, covmodel=diagonal, lsymsqrt=true, lrandrot=true, inflation=0, localization=0
-!   ==> 10, 11, 21 gives exactly same solution for the mean (all uses exact diagonal R)
-!   ==> 12, 13, 22, 23 gives exactly same solution for the mean (all uses ensemble R)
-!   ==> 10, 11, gives exactly same variance (different solvers with exact R=I)
-!   ==> 12, 13 gives exactly same variance (subspace solvers with ensemble R)
-!   ==> 23, 23 gives exactly same variance (subspace solvers with ensemble R)
+   real, allocatable :: mem(:,:),mem0(:,:),E0(:,:),ana(:),fg(:),ave(:,:),var(:,:),obs(:)
+   real :: cpu0,cpu1,wall,dobs
+   integer, allocatable :: obspos(:),rotation_seed(:)
+   integer(kind=8) :: t0,t1,rate
+   integer :: i,j,m,ic,nc,mode,nseed,u
+   character(len=16), allocatable :: cc(:)
+   character(len=32) :: covariance
 
+   if (storage_size(1.0)/=64) error stop 'compile all code with double-precision default real'
+   call read_config()
+   call init_seed()
+   nc=3+nmodes
+   allocate(mem(nx,nrens),mem0(nx,nrens),E0(nrobs,nrens*ne),ana(nx),fg(nx), &
+            ave(nx,nc),var(nx,nc),obs(nrobs),obspos(nrobs),cc(nc))
+   cc(1:3)=['truth           ','first_guess     ','prior           ']
 
-! Model for measurements and errors
-   integer, parameter :: nrobs=50                 ! Number of measurements
-   real               :: obsvar=0.25               ! Measurement variance
-   character(len=8  ) :: covmodel='gaussian'       ! diagonal or gaussian
-   real               :: rd=40.0                   ! Horizontal correlation of observation errors in Gaussian case
-   integer, parameter :: ne=10                     ! scaling size of E used in the analysis scheme R=EE'
-
-! Model ensemble 
-   integer, parameter :: nrens=2000                ! ensemble size
-   real               :: const=4.0                 ! mean of analytical solution
-   real               :: rh=40.0                   ! Horizontal correlation of model fields
-   real               :: dx=1.0                    ! horizontal grid spacing
-   real               :: inivar=1.0                ! Variance of initial ensemble
-
-! Options
-   logical            :: lsymsqrt=.true.           ! Always use Sakovs symmetrical square root rather than one-sided
-   logical            :: lrandrot=.false.           ! Introduce a mean-preserving random rotation in SQRT schemes
-   real               :: truncation=0.99           ! SVD truncation in inversion
-
-! Inflation
-   integer            :: inflate=0                 ! Inflation(0=off, 1=multiplicative, 2=adaptive according to Evensen 2009)
-   real               :: infmult=1.0               ! Factor for multiplicative inflation (also used to scale adaptive inflation if /=1.0)
-
-! Localization
-   integer            :: local=0                   ! Localization (0=off, 1=distance_based (robs), 2=adaptive(obstreshold))
-   real               :: robs=200                  ! Influence radius for localization
-   real               :: obstreshold=0.0           ! Correlation threshold when adaptive is used
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-
-! Cases run
-   integer, parameter :: nc=10
-   character(len=12) :: cc(1:nc)  =(/ 'truth       ','prior       ','prior       ',&
-                                     &'10          ','11          ','12          ','13          ',& 
-                                     &'21          ','22          ','23          '/)
-
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-   real mem(nx,nrens)      ! Work ensemble
-   real mem0(nx,nrens)     ! Initial ensemble
-   real E0(nrobs,nrens*ne) ! A common matrix of measurment perts
-   real E(nrobs,nrens*ne)  ! measurement pert
-   real ana(nx)            ! analytical solution
-   real fg(nx)             ! first guess
-   real ave(nx,nc)         ! ensemble average
-   real var(nx,nc)         ! ensemble variance
-   integer obspos(nrobs)   ! Position of data point
-   real    obs(nrobs)      ! Observations
-   integer i,j,m,ic        ! Counters etc.
-   real dobs
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-   call set_random_seed2   ! New random seed every time
-   
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! The true solution is a perturbation around the value "const" where the 
-! perturbation is a smooth pseudo random field drawn from  N(0,1,rh).
-   print '(a)','main: sampling random truth'
-   call pseudo1D(ana,nx,1,rh,dx,nx)
-   ana=ana+const
-   ic=1 ! Truth
-   ave(:,ic)=ana(:)
-   var(:,ic)=0.0
-   print '(a)','main: truth ok'
-   print *
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! First guess solution is a random perturbation from N(0,1,rh) added to the analytical truth
-   print '(a)','main: generating random first guess'
+   ! Generate a prior mean, independent truth conditional on that mean,
+   ! and a finite ensemble representing the same nominal forecast error.
    call pseudo1D(fg,nx,1,rh,dx,nx)
-   fg=(fg + ana-const)/sqrt(2.0) +  const 
-   ic=2 ! first guess
-   ave(:,ic)=fg(:)
-   var(:,ic)=inivar
-   print '(a)','main: first guess ok'
-   print *
+   fg=fg+const
+   call pseudo1D(ana,nx,1,rh,dx,nx)
+   ana=fg+sqrt(inivar)*ana
+   ave(:,1)=ana
+   var(:,1)=0.0
+   ave(:,2)=fg
+   var(:,2)=inivar
 
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! Generating the measurements uniformly throughout the domain
-   print '(a)','main: generating measurements by first guess'
    dobs=real(nx)/real(nrobs)
    do m=1,nrobs
-      obspos(m)= nint(real(m-1)*dobs + 0.5*dobs)
+      obspos(m)=min(nx,int((real(m)-0.5)*dobs)+1)
    enddo
    call measurements(ana,nx,obs,obspos,nrobs,obsvar,covmodel,rd,dx)
-   print '(a)','main: measurements ok'
-   print *
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! Construct observation perturbations E
-   print '(a)','main: sampling measurement pert into E0'
-   call obspert(E0,nrens*ne,nrobs,.true.,dx,rd,covmodel,obspos)
-! Introduce correct variances
-   E0(:,:)=sqrt(obsvar)*E0(:,:)
-   print '(a)','main: measurement pert ok'
-   print *
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! Initial ensemble is a random perturbation from N(0,inivar,rh) added to the analytical truth
-   print '(a)','main: Generating initial ensemble'
+   print '(a)','Generating prior ensemble'
    call pseudo1D(mem0,nx,nrens,rh,dx,nx)
    call fixsample1D(mem0,nx,nrens)
    do j=1,nrens
-      mem0(:,j)=fg(:) + sqrt(inivar)*mem0(:,j)
+      mem0(:,j)=fg+sqrt(inivar*real(nrens-1)/real(nrens))*mem0(:,j)
    enddo
-   ic=3 ! Prior (should be equal to fg)
-   call ensmean(mem0,ave(1,ic),nx,nrens)
-   call ensvar(mem0,ave(1,ic),var(1,ic),nx,nrens)
-   print '(a)','main: ensemble ok'
-   print *
+   call ensmean(mem0,ave(:,3),nx,nrens)
+   call ensvar(mem0,ave(:,3),var(:,3),nx,nrens)
 
-! Stochastic EnKF 
-   do i=0,4
-      mode_analysis=10+i
-      if (i==4) then
-         mode_analysis=11
-         E0(1,1)=0.0 ! used in EnKF to only resample E0 the first time enkf is called
-         covmodel='diagonal'
-         call obspert(E0,nrens*ne,nrobs,.true.,dx,rd,covmodel,obspos)
-         E0(:,:)=sqrt(obsvar)*E0(:,:)
-      endif
+   print '(a)','Sampling observation perturbations'
+   call obspert(E0,nrens*ne,nrobs,.true.,dx,rd,analysis_covmodel,obspos,nx,batch_size)
+   E0=sqrt(obsvar)*E0
 
-      ic=ic+1
-      print '(a)','++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++'
-      print '(a,i2,a,i2,tr2,a)','main: calling enkf with mode_analysis=',mode_analysis,' ic=',ic,cc(ic)
+
+   ! All schemes start with the same rotation RNG state so changing their
+   ! order does not change the experiment. Their shared E0 is read-only.
+   call random_seed(size=nseed)
+   allocate(rotation_seed(nseed))
+   call random_seed(get=rotation_seed)
+   open(newunit=u,file='diagnostics.csv',status='replace',action='write')
+   write(u,'(a)') 'case,mode,covariance_used,rmse,rms_spread,change_from_prior,obs_rmse,'// &
+                   'rmse_over_prior_rmse,cpu_seconds,wall_seconds'
+   call diagnostic(u,cc(2),-1,'nominal',ave(:,2),var(:,2),ana,ave(:,3),obs,obspos,0.0,0.0)
+   call diagnostic(u,cc(3),-1,'sampled',ave(:,3),var(:,3),ana,ave(:,3),obs,obspos,0.0,0.0)
+   if (write_tecplot) call dumpensemble(mem0,ave(:,3),var(:,3),nrens,nx,cc(3),ndump)
+
+   do i=1,nmodes
+      mode=modes(i)
+      ic=i+3
+      write(cc(ic),'(i2.2)') mode
+      if (mode==10 .and. analysis_covmodel=='gaussian') cc(ic)='10_diag'
+      select case(mode)
+      case(10)
+         if (analysis_covmodel=='diagonal') then
+            covariance='prescribed_diagonal'
+         else
+            covariance='sampled_diagonal_only'
+         endif
+      case(11,21)
+         if (analysis_covmodel=='diagonal') then
+            covariance='prescribed_diagonal'
+         else
+            covariance='sampled_full'
+         endif
+      case(0)
+         covariance='sampled_whitened'
+      case default
+         covariance='sampled_full'
+      end select
+      print '(a,a,a,a)','Analysis ',trim(cc(ic)),': ',trim(covariance)
       mem=mem0
-      E=E0
-      call enkf(mem,nx,nrens,obs,obsvar,obspos,nrobs,mode_analysis,&
-               &truncation,covmodel,dx,rh,rd,lrandrot,lsymsqrt,&
-               &inflate,infmult,local,robs,obstreshold,E,ne)
-      call ensmean(mem,ave(1,ic),nx,nrens)
-      call ensvar(mem,ave(1,ic),var(1,ic),nx,nrens)
-      call dumpensemble(mem,ave,var,nrens,nx,ic,cc,nc)
-
-      if (i==4) then
-         covmodel='gaussian'
-      endif
-
-
+      call random_seed(put=rotation_seed)
+      call cpu_time(cpu0)
+      call system_clock(t0,rate)
+      call enkf(mem,nx,nrens,obs,obsvar,obspos,nrobs,mode,truncation,analysis_covmodel,dx,rh,rd, &
+                lrandrot,lsymsqrt,inflate,infmult,local,robs,obstreshold,E0,ne)
+      call system_clock(t1)
+      call cpu_time(cpu1)
+      wall=real(t1-t0)/real(max(1_8,rate))
+      if (.not.all(ieee_is_finite(mem))) error stop 'nonfinite posterior ensemble'
+      call ensmean(mem,ave(:,ic),nx,nrens)
+      call ensvar(mem,ave(:,ic),var(:,ic),nx,nrens)
+      call diagnostic(u,cc(ic),mode,covariance,ave(:,ic),var(:,ic),ana,ave(:,3),obs,obspos,cpu1-cpu0,wall)
+      if (write_tecplot) call dumpensemble(mem,ave(:,ic),var(:,ic),nrens,nx,cc(ic),ndump)
    enddo
-
-! SQRT EnKF
-   do i=2,3
-      mode_analysis=20+i
-      ic=ic+1
-      print '(a)','++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++'
-      print '(a,i2,a,i2,tr2,a)','main: calling enkf with mode_analysis=',mode_analysis,' ic=',ic,cc(ic)
-      mem=mem0
-      E=E0
-      call enkf(mem,nx,nrens,obs,obsvar,obspos,nrobs,mode_analysis,&
-               &truncation,covmodel,dx,rh,rd,lrandrot,lsymsqrt,&
-               &inflate,infmult,local,robs,obstreshold,E,ne)
-      call ensmean(mem,ave(1,ic),nx,nrens)
-      call ensvar(mem,ave(1,ic),var(1,ic),nx,nrens)
-      call dumpensemble(mem,ave,var,nrens,nx,ic,cc,nc)
-   enddo
-   print '(a)','++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++'
-
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! Dumping the solutions in tecplot format
-   call tecsol(ave,var,obs,obspos,nx,nrobs,nc)
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! Dumping a recidual matrix for the different cases
+   close(u)
+   if (write_tecplot) call tecsol(ave,var,obs,obspos,nx,nrobs,nc,cc)
    call residuals(ave,var,cc,nx,nc)
-
 end program main
-

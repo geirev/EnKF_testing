@@ -1,0 +1,9 @@
+&experiment
+ ! Matched sampled covariance: compare observation-space, subspace and
+ ! whitened inversions; omit mode 10's diagonal approximation.
+ nx=1024, nrens=2000, nrobs=50, ne=10
+ nmodes=7, modes=11,12,13,21,22,23,0
+ covmodel='gaussian', analysis_covmodel='same'
+ obsvar=0.25, rh=40, rd=40, truncation=1.0
+ seed=12345, batch_size=256, ndump=0, write_tecplot=.false.
+/

@@ -1,271 +1,211 @@
 module m_enkf
-contains
-subroutine enkf(mem,nx,nrens,obs,obsvar,obspos,nrobs,mode_analysis,truncation,covmodel,dx,rh,rd,&
-               &lrandrot,lsymsqrt,inflate,infmult,local,robs,obstreshold,E,ne)
-
-   use m_getD
-   use m_obspert
-   use m_analysis, only : analysis
+   use m_analysis, only: analysis
+   use m_preexact, only: preexact
+   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
    implicit none
-   integer, intent(in) :: nx
-   integer, intent(in) :: nrens
-   integer, intent(in) :: ne
-   integer, intent(in) :: nrobs
-   integer, intent(in) :: mode_analysis
+   private
+   public :: enkf
 
-   real,    intent(inout) :: mem(nx,nrens)
-   real,    intent(in) :: obs(nrobs)
-   real,    intent(in) :: obsvar
+contains
+
+subroutine enkf(mem,nx,nrens,obs,obsvar,obspos,nrobs,mode_analysis,truncation,covmodel,dx,rh,rd, &
+                lrandrot,lsymsqrt,inflate,infmult,local,robs,obstreshold,E,ne,verbose)
+! Observation operator: direct selection of grid points.
+! E is unmodified. S is the unnormalized anomaly matrix.
+! For diagonal errors, 10/11/21 use prescribed R; 12/13/22/23/00 use sampled R.
+! For Gaussian errors, all methods use the common sampled covariance except
+! 10, which intentionally ignores off-diagonal entries. Mode 00 whitens it.
+! Localization is periodic; robs and dx are in the same physical units.
+! Rows with identical active observation sets share a single analysis call.
+   integer, intent(in) :: nx,nrens,nrobs,ne,mode_analysis,inflate,local
+   real, intent(inout) :: mem(nx,nrens)
+   real, intent(in) :: obs(nrobs),obsvar,E(nrobs,nrens*ne)
    integer, intent(in) :: obspos(nrobs)
+   real, intent(in) :: truncation,dx,rh,rd,infmult,robs,obstreshold
+   character(len=*), intent(in) :: covmodel
+   logical, intent(in) :: lrandrot,lsymsqrt
+   logical, optional, intent(in) :: verbose
 
-   logical, intent(in) :: lrandrot
-   logical, intent(in) :: lsymsqrt
+   real, allocatable :: S(:,:),Eu(:,:),D(:,:),innovation(:),meanS(:),anomaly(:)
+   real, allocatable :: subA(:,:),subS(:,:),subE(:,:),subD(:,:),subinnov(:)
+   logical, allocatable :: active(:,:),done(:)
+   integer, allocatable :: rows(:),idx(:)
+   integer :: i,j,m,k,nre,nobs,nrows,ngroups,nactive
+   real :: scale,stdA,stdS,corr,dist,offset,shift
+   logical :: prescribed_diag, talk, need_errors
 
-   integer, intent(in) :: local
-   real,    intent(in) :: robs          ! influence radii for the measurements
-   real,    intent(in) :: obstreshold
+   talk=.true.
+   if (present(verbose)) talk=verbose
+   if (nrens<2 .or. ne<1 .or. nx<0 .or. nrobs<0) error stop 'enkf: invalid dimensions'
+   if (int(nrens,8)*int(ne,8)>huge(1)) error stop 'enkf: too many error samples'
+   if (.not.(obsvar>0.0 .and. ieee_is_finite(obsvar))) error stop 'enkf: invalid obsvar'
+   if (.not.(truncation>0.0 .and. truncation<=1.0)) error stop 'enkf: invalid truncation'
+   if (inflate<0 .or. inflate>3 .or. .not.(infmult>=0.0 .and. ieee_is_finite(infmult))) &
+      error stop 'enkf: invalid inflation'
+   if (local<0 .or. local>2) error stop 'enkf: invalid localization'
+   if (.not.(robs>=0.0 .and. ieee_is_finite(robs))) error stop 'enkf: invalid radius'
+   if (.not.(obstreshold>=0.0 .and. obstreshold<=1.0)) error stop 'enkf: invalid correlation cutoff'
+   if (.not.(dx>0.0 .and. rh>=0.0 .and. rd>=0.0)) error stop 'enkf: invalid spatial parameters'
+   if (covmodel/='diagonal' .and. covmodel/='gaussian') error stop 'enkf: invalid covariance model'
+   select case(mode_analysis)
+   case(0,10,11,12,13,21,22,23)
+   case default
+      error stop 'enkf: invalid analysis mode'
+   end select
+   if (nx==0 .or. nrobs==0) return
+   if (any(obspos<1) .or. any(obspos>nx)) error stop 'enkf: observation index out of range'
+   if (.not.all(ieee_is_finite(mem)) .or. .not.all(ieee_is_finite(E)) .or. &
+       .not.all(ieee_is_finite(obs))) error stop 'enkf: nonfinite input'
 
-   integer, intent(in) :: inflate
-   real, intent(in)    :: infmult
+   nre=nrens*ne
+   prescribed_diag=covmodel=='diagonal' .and. &
+                   (mode_analysis==10 .or. mode_analysis==11 .or. mode_analysis==21)
+   need_errors=mode_analysis/=10 .and. .not.prescribed_diag
+   if (talk .and. covmodel=='gaussian' .and. mode_analysis==10) &
+      print '(a)','   mode 10: diagonal approximation; mode 00 whitens correlated R'
 
-   real,    intent(in) :: truncation
-   character(len=8), intent(in) :: covmodel
-   real,    intent(in) :: dx
-   real,    intent(in) :: rh
-   real,    intent(in) :: rd
-
-   real,    intent(inout) :: E(nrobs,nrens*ne)   
-
-!   character(len=2) cmode
-!   real, allocatable :: Rsamp(:,:)
-   real, allocatable :: R(:,:)
-   real, allocatable :: D(:,:) 
-   real, allocatable :: S(:,:)
-   real, allocatable :: meanS(:)
-   real, allocatable :: innovation(:)
-   real, allocatable :: scaling(:)
-   real, allocatable :: ES(:,:)
-
-   integer iens,m,i,j
-   logical :: lupdate_randrot=.true.
-
-! Local analysis variables
-   integer l,icall
-   logical lobs(nrobs)           ! which measurements are active
-   integer nobs
-   logical local_rot
-   real corr(nrobs),stdA,aveA,stdS
-!   real dist
-   real, allocatable, dimension(:,:) :: subS,subE,subD, subR
-   real, allocatable, dimension(:,:)   :: submem
-   real, allocatable :: subinnovation(:)
-   real :: start, finish
-! End Local analysis variables
-
-   allocate(D(nrobs,nrens))
-   allocate(S(nrobs,nrens))
-   allocate(meanS(nrobs))
-   allocate(scaling(nrobs))
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! Observe ensemble to construct the matrix S=HA
-   do iens =1, nrens
-      do m =1, nrobs
-         S(m,iens)      =  mem(obspos(m),iens)
-      enddo
+   allocate(S(nrobs,nrens),Eu(nrobs,nre),D(nrobs,nrens),innovation(nrobs),meanS(nrobs))
+   do j=1,nrens
+      S(:,j)=mem(obspos,j)
    enddo
 
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! Construct ensemble of measurements D=d+E
-   do iens=1,nrens
-      do m=1,nrobs
-         D(m,iens)=obs(m)+E(m,iens)
-      enddo
-   enddo
-
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! Compute innovation D'=D-HA
-   D=D-S
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! Compute mean(HA)
-   meanS=0.0
-   do iens=1,nrens
    do m=1,nrobs
-      meanS(m)=meanS(m)+S(m,iens)
-   enddo
-   enddo
-   meanS=(1.0/float(nrens))*meanS
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! Compute HA'=HA-mean(HA)
-   do iens=1,nrens
-      S(:,iens)=S(:,iens)-meanS(:)
-   enddo
-
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-   allocate(R(nrobs,nrobs))
-!   allocate(Rsamp(nrobs,nrobs))
-   R=0.0
-   if (mode_analysis==11 .or. mode_analysis==21) then
-      print '(a,a)','       enkf: Exact R using covariance model: ',trim(covmodel)
-      select case (trim(covmodel))
-      case ('diagonal')
-         do m=1,nrobs
-            R(m,m)=obsvar
-         enddo
-      case ('gaussian')
-!         do i=1,nrobs
-!         do j=1,nrobs
-!            dist=abs(obspos(i)-obspos(j))
-!            if (dist > real(nx)/2.0) dist = real(nx) - dist
-!            R(i,j)=obsvar*exp(-dist**2/rd**2)
-!         enddo
-!         enddo
-         allocate(ES(nrobs,10000))
-         print '(a)','main: sampling measurement pert into ES(nrobs,2000)'
-         call obspert(ES,10000,nrobs,.true.,dx,rd,covmodel,obspos)
-         ES(:,:)=sqrt(obsvar)*ES(:,:)
-         R=matmul(ES,transpose(ES))/real(10000-1)
-         deallocate(ES)
-      case default
-         print '(a,a)','       enkf: covmodel is invalid : ',trim(covmodel)
-      end select
-
-   else
-      print '(a,a)',   '       enkf: lowrank R using covariance model: ',trim(covmodel)
-      print '(a,i6,a)','       enkf: lowrank R generated using ',ne*nrens,' realizations'
-      R=matmul(E,transpose(E))/float(nrens*ne-1)
-   endif
-
-
-   allocate(innovation(nrobs))
-   do m =1, nrobs
-      innovation(m)      = obs(m)- meanS(m)
+      ! Shift before taking means so constant fields give exact zero anomalies.
+      offset=S(m,1)
+      S(m,:)=S(m,:)-offset
+      shift=sum(S(m,:))/real(nrens)
+      meanS(m)=offset+shift
+      S(m,:)=S(m,:)-shift
+      innovation(m)=obs(m)-meanS(m)
+      Eu(m,:)=E(m,:)-E(m,1)
+      Eu(m,:)=Eu(m,:)-sum(Eu(m,:))/real(nre)
+      if (prescribed_diag) then
+         scale=sqrt(obsvar)
+      else
+         scale=norm2(Eu(m,:))/sqrt(real(nre-1))
+         if (.not.(scale>sqrt(tiny(1.0)))) error stop 'enkf: zero sampled observation variance'
+      endif
+      S(m,:)=S(m,:)/scale
+      Eu(m,:)=Eu(m,:)/scale
+      innovation(m)=innovation(m)/scale
+      ! The first N of M samples need to be centered independently.
+      D(m,:)=innovation(m)+Eu(m,1:nrens)-sum(Eu(m,1:nrens))/real(nrens)-S(m,:)
    enddo
 
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! Scaling of matrices
-   print '(a)','       enkf: scale matrices'
-   do m=1,nrobs
-      scaling(m)=1./sqrt(R(m,m)) 
-      S(m,:)=scaling(m)*S(m,:)
-      E(m,:)=scaling(m)*E(m,:)
-      D(m,:)=scaling(m)*D(m,:)
-      innovation(m)=scaling(m)*innovation(m)
-   enddo
-
-   do j=1,nrobs
-   do i=1,nrobs
-      R(i,j)=scaling(i)*R(i,j)*scaling(j)
-   enddo
-   enddo
-
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! Computing analysis
-   call cpu_time(start)
    if (local==0) then
-      print '(a,i2)','       enkf: calling global analysis with mode: ',mode_analysis
-      call analysis(mem, R, E, S, D, innovation, nx, nrens, nrobs, .true., truncation, mode_analysis, &
-                      lrandrot, lupdate_randrot, lsymsqrt, inflate, infmult, ne)
+      call update(mem,S,Eu,D,innovation,.true.)
+      return
+   endif
 
-   else 
-      print '(a,i2)','       enkf: calling local analysis with mode: ',mode_analysis,local
-      icall=0
-      do i=1,nx
-         nobs=0
-         lobs(:)=.false.
+   ! Compute all selections from the prior, not from partially updated rows.
+   allocate(active(nrobs,nx),done(nx),anomaly(nrens))
+   active=.false.
+   do i=1,nx
+      if (local==1) then
+         do m=1,nrobs
+            dist=real(abs(obspos(m)-i))
+            dist=min(dist,real(nx)-dist)*dx
+            active(m,i)=dist<robs
+         enddo
+      else
+         anomaly=mem(i,:)-mem(i,1)
+         anomaly=anomaly-sum(anomaly)/real(nrens)
+         stdA=norm2(anomaly)
+         if (stdA<=sqrt(tiny(1.0))) cycle
+         do m=1,nrobs
+            stdS=norm2(S(m,:))
+            if (stdS<=sqrt(tiny(1.0))) cycle
+            corr=dot_product(anomaly/stdA,S(m,:)/stdS)
+            corr=max(-1.0,min(1.0,corr))
+            active(m,i)=abs(corr)>obstreshold
+         enddo
+      endif
+   enddo
 
-
-
-! Distace based localization
-         if (local == 1) then
-            do m=1,nrobs
-               if (real(abs(obspos(m)-i)) < robs) then
-                  lobs(m)=.true.
-                  nobs=nobs+1
-               endif
-            enddo
-         endif
-
-! Adaptive localization
-         if(local == 2) then
-            stdA=0.0
-            aveA=0.0
-            do l=1,nrens
-               aveA=aveA+mem(i,l)
-               stdA=stdA+mem(i,l)*mem(i,l)
-            enddo
-            aveA=aveA/real(nrens)
-            stdA=stdA/real(nrens)
-            stdA=stdA-aveA**2
-            stdA=sqrt(stdA)
-
-            do m=1,nrobs
-               corr(m)=0.0
-               stdS=0.0
-               do l=1,nrens
-                  stdS=stdS+S(m,l)*S(m,l)
-                  corr(m)=corr(m)+S(m,l)*mem(i,l)
-               enddo
-               stdS=sqrt(stdS/real(nrens))
-               corr(m)=corr(m)/real(nrens)
-               corr(m)=corr(m)/(stdS*stdA)
-            enddo
-
-            do m=1,nrobs
-               if (abs(corr(m)) > obstreshold) then
-                  lobs(m)=.true.
-                  nobs=nobs+1
-               endif
-            enddo
-         endif
-
-
-         if (nobs > 0) then
-            allocate(subD(nobs,nrens))
-            allocate(subE(nobs,nrens*ne))
-            allocate(subS(nobs,nrens))
-            allocate(subR(nobs,nobs))
-            call getD(D,subD,nrobs,nrens,lobs,nobs) ! the innovations to use 
-            call getD(E,subE,nrobs,nrens*ne,lobs,nobs) ! the observation errors to use
-            call getD(S,subS,nrobs,nrens,lobs,nobs) ! the HA' to use
-            subR=matmul(subE,transpose(subE))/float(nrens*ne)
-            allocate(subinnovation(nobs))
-            allocate(submem(1,nrens))
-            l=0
-            do m =1, nrobs
-               if (lobs(m)) then
-                  l=l+1
-                  subinnovation(l)      = obs(m)- meanS(m)
-               endif
-            enddo
-
-
-            submem(1,:)=mem(i,:)
-            icall=icall+1
-            if (lupdate_randrot .and. icall==1) then
-                local_rot=.true.
-            else
-                local_rot=.false.
-            endif
-            call analysis(submem, subR, subE, subS, subD, subinnovation, 1, nrens, nobs, .false., truncation, mode_analysis, &
-                         lrandrot, local_rot, lsymsqrt, inflate, infmult, ne)
-            mem(i,:)=submem(1,:)
-            deallocate(subD, subE, subS, subR, subinnovation, submem)
+   done=.not.any(active,dim=1)
+   nactive=count(.not.done)
+   allocate(rows(nx))
+   ngroups=0
+   do i=1,nx
+      if (done(i)) cycle
+      idx=pack([(m,m=1,nrobs)],active(:,i))
+      nobs=size(idx)
+      nrows=0
+      do k=i,nx
+         if (done(k)) cycle
+         if (all(active(:,k).eqv.active(:,i))) then
+            nrows=nrows+1
+            rows(nrows)=k
+            done(k)=.true.
          endif
       enddo
-   endif
-   call cpu_time(finish)
-   print '("   analysis: time = ",f6.3," seconds.")',finish-start
-   print '(a)','       enkf: done'
+      ! Each row is updated exactly once. Reuse the same random rotation
+      ! throughout a serial local analysis, as required by m_analysis.
+      subA=mem(rows(1:nrows),:)
+      subS=S(idx,:)
+      subD=D(idx,:)
+      subinnov=innovation(idx)
+      if (need_errors) then
+         subE=Eu(idx,:)
+      else
+         allocate(subE(nobs,1))
+         subE=0.0
+      endif
+      call update(subA,subS,subE,subD,subinnov,ngroups==0)
+      mem(rows(1:nrows),:)=subA
+      ngroups=ngroups+1
+      deallocate(subA,subS,subE,subD,subinnov)
+   enddo
+   if (talk) print '(a,i0,a,i0,a,i0)', '   local: ',nactive,' active state rows in ',ngroups,' groups; mode ',mode_analysis
 
-   deallocate(innovation)
-   deallocate(R)
+contains
 
+subroutine update(A,Sl,El,Dl,iv,rotate)
+   real, contiguous, intent(inout) :: A(:,:),Sl(:,:),Dl(:,:)
+   real, contiguous, intent(in) :: El(:,:)
+   real, intent(in) :: iv(:)
+   logical, intent(in) :: rotate
+   real, allocatable :: Rl(:,:),S0(:,:),D0(:,:),dummy(:,:)
+   integer :: ml,nd,j,rank,mode
 
-end subroutine
-end module
+   ml=size(Sl,1)
+   nd=size(A,1)
+   mode=mode_analysis
+   select case(mode)
+   case(0)
+      ! SVD whitening of sampled R. With deficient rank, this is a
+      ! projected solve in the resolved error subspace, not full inversion.
+      call preexact(El,Sl,Dl,ml,nrens,nre,rank)
+      if (rank==0) return
+      if (talk .and. local==0 .and. rank<ml) print '(a,i0,a,i0)','   whitening rank ',rank,' of ',ml
+      S0=Sl(1:rank,:)
+      D0=Dl(1:rank,:)
+      allocate(dummy(rank,1))
+      dummy=0.0
+      call analysis(A,dummy,dummy,S0,D0,iv(1:rank),nd,nrens,rank,.false.,truncation,10, &
+                    lrandrot,rotate,lsymsqrt,inflate,infmult,ne)
+      return
+   case(10,13,23)
+      ! R is not accessed by these modes.
+      allocate(Rl(ml,1))
+      Rl=0.0
+   case(11,12,21,22)
+      ! Construct exactly the covariance of the active rows of the
+      ! global scaled covariance, without allocating global dense R.
+      allocate(Rl(ml,ml))
+      if (prescribed_diag) then
+         Rl=0.0
+         do j=1,ml
+            Rl(j,j)=1.0
+         enddo
+      else
+         call dgemm('N','T',ml,ml,nre,1.0/real(nre-1),El,ml,El,ml,0.0,Rl,ml)
+      endif
+   end select
+
+   call analysis(A,Rl,El,Sl,Dl,iv,nd,nrens,ml,talk.and.local==0,truncation,mode, &
+                 lrandrot,rotate,lsymsqrt,inflate,infmult,ne)
+end subroutine update
+
+end subroutine enkf
+end module m_enkf

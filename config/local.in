@@ -1,0 +1,8 @@
+&experiment
+ nx=128, nrens=60, nrobs=12, ne=4
+ covmodel='gaussian', analysis_covmodel='same'
+ nmodes=4, modes=11,13,21,23
+ rh=12, rd=10, truncation=1.0
+ local=1, robs=16.0, lrandrot=.true.
+ seed=12345, ndump=0, write_tecplot=.false.
+/

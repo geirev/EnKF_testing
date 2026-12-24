@@ -1,33 +1,29 @@
 module m_dumpensemble
+   implicit none
+   private
+   public :: dumpensemble
 contains
-subroutine dumpensemble(mem,ave,var,nrens,nx,ic,cc,nc)
-   integer, intent(in) :: nrens
-   integer, intent(in) :: nx
-   integer, intent(in) :: nc
-   real, intent(in)    :: mem(nx,nrens)
-   real, intent(in)    :: ave(nx,nc)
-   real, intent(in)    :: var(nx,nc)
-   integer, intent(in) :: ic
-   character(len=12), intent(in) :: cc(nc)
-   integer, parameter :: nrensmax=100
-
-   integer :: nn,j,k
-   nn=min(nrensmax,nrens)
-   
-   print '(a,a,i2)','Dumping ensemble:',cc(ic)
-   open(10,file='ensemble_'//trim(cc(ic))//'.dat')
-      write(10,*)'TITLE = "ensemble"'
-      write(10,*)'VARIABLES = "i-index" "ave" "var"'
-      write(10,'(30(a,i3,a))')(' "',j,'"',j=1,nn)
-      write(10,'(a,i5,a)')' ZONE  F=BLOCK, I=',nx
-      write(10,'(30I5)')(k,k=1,nx)
-      write(10,900)(ave(k,ic),k=1,nx)
-      write(10,900)(var(k,ic),k=1,nx)
-      do j=1,nn
-         write(10,900)(mem(k,j),k=1,nx)
-      enddo
-  900 format(10(1x,e12.5))
-   close(10)
-
-end subroutine
-end module
+subroutine dumpensemble(mem,ave,var,nrens,nx,label,ndump)
+   integer, intent(in) :: nx,nrens,ndump
+   real, intent(in) :: mem(nx,nrens),ave(nx),var(nx)
+   character(len=*), intent(in) :: label
+   integer :: nn,j,k,u
+   nn=min(ndump,nrens)
+   if (nn<1) return
+   open(newunit=u,file='ensemble_'//trim(label)//'.dat',status='replace',action='write')
+   write(u,'(a)') 'TITLE = "ensemble '//trim(label)//'"'
+   write(u,'(a)',advance='no') 'VARIABLES = "i-index" "ave" "var"'
+   do j=1,nn
+      write(u,'(a,i0,a)',advance='no') ' "member ',j,'"'
+   enddo
+   write(u,*)
+   write(u,'(a,i0)') 'ZONE F=BLOCK, I=',nx
+   write(u,'(20i12)') (k,k=1,nx)
+   write(u,'(6(1x,es24.16))') ave
+   write(u,'(6(1x,es24.16))') var
+   do j=1,nn
+      write(u,'(6(1x,es24.16))') mem(:,j)
+   enddo
+   close(u)
+end subroutine dumpensemble
+end module m_dumpensemble

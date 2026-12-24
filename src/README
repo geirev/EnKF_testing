@@ -1,7 +1,2 @@
-This is a test code for the EnKF analysis schemes.
-
-The EnKF analysis is run using different version of the update scheme.
-
-The m_enkf.F90 routine is an extensive implementation for local analysis.
-
-To compile and link, you also need to install the Sampling distribution
+See ../README.md for build instructions, configuration, numerical conventions,
+regression testing and migration notes.

@@ -1,38 +1,39 @@
 module m_tecsol
-implicit none
+   implicit none
+   private
+   public :: tecsol
 contains
-subroutine tecsol(ave,var,obs,obspos,nx,nrobs,nc)
-   integer, intent(in)   :: nx
-   integer, intent(in)   :: nrobs
-   integer, intent(in)   :: nc
-   real,    intent(in)   :: ave(nx,nc)
-   real,    intent(in)   :: var(nx,nc)
-   integer, intent(in)   :: obspos(nrobs)
-   real,    intent(in)   :: obs(nrobs)
-   integer ic,i
-   
-   print '(a)','Dumping solutions to solutions.dat'
-   open(10,file='solutions.dat')
-   write(10,*)'TITLE = "Solutions"'
-   write(10,*)'VARIABLES = "i" "Truth" "First guess" "Prior" "10" "11" "12" "13" "21" "22" "23"'
-   write(10,'(a,i5,a,i5,a)')' ZONE T="Average"  F=BLOCK, I=',nx,', J=1, K=1'
-   write(10,'(20I5)')(i         ,i=1,nx)
+subroutine tecsol(ave,var,obs,obspos,nx,nrobs,nc,cc)
+   integer, intent(in) :: nx,nrobs,nc,obspos(nrobs)
+   real, intent(in) :: ave(nx,nc),var(nx,nc),obs(nrobs)
+   character(len=*), intent(in) :: cc(nc)
+   integer :: u,i,ic
+   open(newunit=u,file='solutions.dat',status='replace',action='write')
+   write(u,'(a)') 'TITLE = "Solutions"'
+   write(u,'(a)',advance='no') 'VARIABLES = "i"'
    do ic=1,nc
-      write(10,'(20g13.5)')(ave(i,ic) ,i=1,nx)
+      write(u,'(a)',advance='no') ' "'//trim(cc(ic))//'"'
    enddo
-
-   write(10,'(a,i5,a,i5,a)')' ZONE T="Std Dev"  F=BLOCK, I=',nx,', J=1, K=1'
-   write(10,'(20I5)')(i         ,i=1,nx)
+   write(u,*)
+   write(u,'(a,i0)') 'ZONE T="Average", F=BLOCK, I=',nx
+   write(u,'(20i12)') (i,i=1,nx)
    do ic=1,nc
-      write(10,'(20g13.5)')(var(i,ic) ,i=1,nx)
+      write(u,'(6(1x,es24.16))') ave(:,ic)
    enddo
-
-   write(10,'(a,i5,a,i5,a)')' ZONE T="observations"  F=BLOCK, I=',nrobs,', J=1, K=1'
-   write(10,'(20I5)')(obspos(i) ,i=1,nrobs)
+   write(u,'(a,i0)') 'ZONE T="Std Dev", F=BLOCK, I=',nx
+   write(u,'(20i12)') (i,i=1,nx)
    do ic=1,nc
-      write(10,'(20g13.5)')(obs(i) ,i=1,nrobs)
+      write(u,'(6(1x,es24.16))') sqrt(max(0.0,var(:,ic)))
    enddo
-   close(10)
-end subroutine
-end module
-
+   close(u)
+   ! Observations have their own Tecplot data set (no repeated columns).
+   open(newunit=u,file='observations.dat',status='replace',action='write')
+   write(u,'(a)') 'TITLE = "Observations"'
+   write(u,'(a)') 'VARIABLES = "i" "obs"'
+   write(u,'(a,i0)') 'ZONE T="Observations", F=POINT, I=',nrobs
+   do i=1,nrobs
+      write(u,'(i12,1x,es24.16)') obspos(i),obs(i)
+   enddo
+   close(u)
+end subroutine tecsol
+end module m_tecsol

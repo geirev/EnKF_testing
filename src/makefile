@@ -1,109 +1,85 @@
-BUILD = ../build
-VPATH = .:RCS:$(BUILD)
+# Build the testing program using the updated EnKF_analysis module interface.
+.DEFAULT_GOAL := all
+BUILD ?= ../build
+builddir := $(abspath $(BUILD))
+objdir := $(builddir)/obj
+analysisbuild := $(builddir)/analysis
+samplingbuild := $(builddir)/sampling
 
-.SUFFIXES:
-.SUFFIXES: .o .F90 .f90 .F .f .H .h  
+ANALYSIS_DIR ?= ../../EnKF_analysis
+SAMPLING_DIR ?= ../../EnKF_sampling
+analysislib := $(abspath $(ANALYSIS_DIR))/lib
+samplinglib := $(abspath $(SAMPLING_DIR))/lib
 
-
-
-LD = gfortran
-CF90 = gfortran
-CF77 = gfortran
-
-OPT_FFLAGS = -c -fdefault-real-8 -O3
-
-PAR = 
-DEBUG_FFLAGS = -c -g -fdefault-real-8 -C -u -Xlist -O2 -std=gnu -fimplicit-none -frange-check -fmax-errors=10 -pedantic -pedantic-errors -Waliasing -Wampersand -Wcharacter-truncation -Wline-truncation -Wsurprising -Wno-tabs -Wunderflow -ffpe-trap=invalid,zero,overflow -Wunused -Werror -O3 
-
-FFLAGS =  $(OPT_FFLAGS)
-FFLAGS =  $(DEBUG_FFLAGS)
-
-# run ulimit -c unlimited
-
-F77FLG =  
-
-F90FLG =  
-
-LINKFLAGS =
-
-
-CPPARCH = 
-CPPMODEL  =  
-
-
-CPPFLAGS = -traditional -P $(CPPARCH) $(CPPMODEL)
-
-LIBS =    ./libenkfanalysis.a ./libsampling.a -lblas -lfftw3 -llapack
-
-BINDIR = $(HOME)/bin
-
+FC = gfortran
+CF90 ?= $(FC)
+LD = $(CF90)
 CPP = /usr/bin/cpp
-
-
-# Rules for running cpp and updating files in $(BUILD) directory
-.H.h:
-	@mkdir -p $(BUILD)
-	@rm -f ./$(BUILD)/$*.h
-	cat MODEL.CPP $*.H | $(CPP) $(CPPFLAGS) > ./$(BUILD)/$*.h
-
-
-.F90.o:
-	@mkdir -p $(BUILD)
-	@rm -f ./$(BUILD)/$*.f90
-	@cat MODEL.CPP $*.F90 | $(CPP) $(CPPFLAGS) > ./$(BUILD)/$*.f90
-	cd $(BUILD) ; $(CF90) $(FFLAGS) $(F90FLG) -o $*.o $*.f90  
-
-.F.o:
-	@mkdir -p $(BUILD)
-	@rm -f ./$(BUILD)/$*.f
-	@cat MODEL.CPP $*.F | $(CPP) $(CPPFLAGS) > ./$(BUILD)/$*.f
-	cd $(BUILD) ; $(CF77) $(FFLAGS) $(F77FLG) -o $*.o $*.f  
-
-
-
+DEBUG ?= 0
+BINDIR ?= $(HOME)/bin
+RUN_DIR ?= ../run
+ifeq ($(DEBUG),1)
+  FFLAGS ?= -O0 -g -fdefault-real-8 -fcheck=all -ffpe-trap=invalid,zero,overflow -Wall
+else
+  FFLAGS ?= -O2 -g -fdefault-real-8
+endif
+LIBS ?= -llapack -lblas -lfftw3
 include source.files
 include target.mk
+include depends.file
 
-INC2 =$(INC1:.H=.h)
-FILES =$(F90FILES) $(F77FILES) $(MODULES)
-FFILES =$(F90FILES:.F90=.f90) $(F77FILES:.F=.f) $(MODULES:.F90=.f90)
-OBJECTS = $(F90FILES:.F90=.o) $(F77FILES:.F=.o) 
-OMOD = $(MODULES:.F90=.o) $(MODULES77:.F=.o)
+analysisarchive := $(analysisbuild)/libenkfanalysis.a
+samplingarchive := $(samplingbuild)/libsampling.a
+OBJECTS := $(addprefix $(objdir)/,$(F90SOURCE:.F90=.o))
+testobjects := $(filter-out $(objdir)/main.o,$(OBJECTS)) $(objdir)/regression.o
+exe := $(builddir)/$(TARGET)
+regression := $(builddir)/regression
+stamp := $(builddir)/.config
 
+.PHONY: all libs install clean check run FORCE
+all: $(exe)
+libs: $(analysisarchive) $(samplingarchive)
 
+# Rebuild when the compiler, flags or library location changes. Only remove
+# owned build subdirectories. Separate library module directories avoid collisions.
+$(stamp): FORCE
+	@mkdir -p "$(builddir)"
+	@printf '%s\n' '$(CF90)' '$(LD)' '$(FFLAGS)' '$(F90FLG)' '$(CPP) $(CPPFLAGS) $(CPPARCH) $(CPPMODEL)' '$(LINKFLAGS) $(LIBDIR) $(LIBS)' '$(analysislib)' '$(samplinglib)' > "$@.tmp"
+	@if ! cmp -s "$@.tmp" "$@"; then \
+	  rm -rf "$(objdir)" "$(analysisbuild)" "$(samplingbuild)"; \
+	  rm -f "$(exe)" "$(regression)"; mv "$@.tmp" "$@"; \
+	else rm "$@.tmp"; fi
+	@mkdir -p "$(objdir)" "$(analysisbuild)" "$(samplingbuild)"
 
+# The updated analysis Makefile accepts an absolute path. The original
+# sampling Makefile needs a path relative to its own lib directory.
+$(analysisarchive): $(stamp) FORCE
+	+$(MAKE) -C "$(analysislib)" BUILD="$(analysisbuild)" CF90="$(CF90)" FFLAGS="$(FFLAGS)" DEBUG="$(DEBUG)"
+$(samplingarchive): $(stamp) FORCE
+	+$(MAKE) -C "$(samplinglib)" libsampling.a BUILD="$$(realpath --relative-to="$(samplinglib)" "$(samplingbuild)")" CF90="$(CF90)" FFLAGS="-c $(FFLAGS)"
 
-all: libsampling.a libenkfanalysis.a $(TARGET) install
+$(objdir)/%.o: %.F90 MODEL.CPP makefile $(stamp) $(analysisarchive) $(samplingarchive)
+	cat MODEL.CPP "$<" | $(CPP) -traditional -P $(CPPARCH) $(CPPMODEL) $(CPPFLAGS) > "$(objdir)/$*.f90"
+	cd "$(objdir)" && $(CF90) $(FFLAGS) $(F90FLG) -I"$(analysisbuild)" -I"$(samplingbuild)" -c "$*.f90" -o "$*.o"
 
-libsampling.a:
-	cd ../../EnKF_sampling/lib; make BUILD=../../EnKF_testing/build
+$(exe): $(OBJECTS) $(analysisarchive) $(samplingarchive)
+	$(LD) $(LINKFLAGS) -o "$@" $(OBJECTS) "$(analysisarchive)" "$(samplingarchive)" $(LIBDIR) $(LIBS)
 
-libenkfanalysis.a:
-	cd ../../EnKF_analysis/lib; make BUILD=../../EnKF_testing/build
+$(regression): $(testobjects) $(analysisarchive) $(samplingarchive)
+	$(LD) $(LINKFLAGS) -o "$@" $(testobjects) "$(analysisarchive)" "$(samplingarchive)" $(LIBDIR) $(LIBS)
 
+check: $(regression) $(exe)
+	"$(regression)"
+	bash smoke.sh "$(exe)" "$(abspath ../config)"
 
+run: $(exe)
+	mkdir -p "$(RUN_DIR)"
+	cd "$(RUN_DIR)" && "$(exe)" $(if $(CONFIG),"$(abspath $(CONFIG))")
 
-$(TARGET): $(INC2) $(OMOD) $(OBJECTS) 
-	@mkdir -p $(BUILD)
-	cd ./$(BUILD) ; $(LD) $(LINKFLAGS) -o $(TARGET) $(OMOD) $(OBJECTS) $(LIBDIR) $(LIBS) 
-
-install:
-	cp $(BUILD)/$(TARGET) $(BINDIR)
-
+install: $(exe)
+	mkdir -p "$(BINDIR)"
+	install -m 755 "$(exe)" "$(BINDIR)/$(TARGET)"
 
 clean:
-	cd ./$(BUILD) ; rm -rf *.o *.mod *.f90 rii_files
-
-new: source depend
-
-source:
-	mksource.sh > source.files
-
-depend:
-	mkdepend_linux.pl | sort -u > depends.file
-
-tags: $(FILES)
-	ctags *.F90
-	#f90tags.sh
-
-include depends.file
+	rm -rf "$(objdir)" "$(analysisbuild)" "$(samplingbuild)"
+	rm -f "$(exe)" "$(regression)" "$(stamp)"
